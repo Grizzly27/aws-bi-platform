@@ -45,7 +45,7 @@ def create_glue_jobs():
                 '--job-language': 'python',
                 '--job-bookmark-option': 'job-bookmark-enable',
                 '--enable-metrics': '',
-                '--FRED_API_KEY': '3e1eb86188b77f90d0763205a87cada5',
+                '--FRED_API_KEY': os.environ.get('FRED_API_KEY', 'YOUR_FRED_API_KEY_HERE'),
                 '--OUTPUT_BUCKET': 'bi-platform-raw-data'
             },
             'MaxRetries': 2,

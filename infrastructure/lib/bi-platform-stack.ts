@@ -85,7 +85,7 @@ export class BIPlatformStack extends cdk.Stack {
         '--job-language': 'python',
         '--job-bookmark-option': 'job-bookmark-enable',
         '--enable-metrics': '',
-        '--FRED_API_KEY': '3e1eb86188b77f90d0763205a87cada5',
+        '--FRED_API_KEY': process.env.FRED_API_KEY || 'YOUR_FRED_API_KEY_HERE',
         '--OUTPUT_BUCKET': rawDataBucket.bucketName,
       },
       maxRetries: 2,

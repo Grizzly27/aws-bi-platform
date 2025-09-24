@@ -7,7 +7,7 @@ A comprehensive self-service BI platform that enables users to create custom das
 
 ### 1. Data Ingestion Layer
 - **FRED Data Ingestion**: AWS Glue job to pull economic data from FRED API
-  - API Key: `3e1eb86188b77f90d0763205a87cada5`
+  - API Key: Set via environment variable `FRED_API_KEY`
   - Daily automated refresh
   - Store raw data in S3 (JSON format)
   - Error handling and retry logic
