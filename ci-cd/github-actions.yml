@@ -1,0 +1,230 @@
+name: BI Platform CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Run daily data pipeline at 6 AM UTC
+    - cron: '0 6 * * *'
+
+env:
+  AWS_REGION: us-east-1
+  NODE_VERSION: '18'
+  PYTHON_VERSION: '3.9'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        component: [frontend, backend, infrastructure]
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+        cache-dependency-path: ${{ matrix.component }}/package-lock.json
+    
+    - name: Install dependencies
+      run: |
+        cd ${{ matrix.component }}
+        npm ci
+    
+    - name: Run tests
+      run: |
+        cd ${{ matrix.component }}
+        npm test
+    
+    - name: Run security audit
+      run: |
+        cd ${{ matrix.component }}
+        npm audit --audit-level moderate
+    
+    - name: Upload coverage reports
+      if: matrix.component != 'infrastructure'
+      uses: codecov/codecov-action@v3
+      with:
+        directory: ${{ matrix.component }}/coverage
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Install root dependencies
+      run: npm ci
+    
+    - name: Build applications
+      run: |
+        npm run build
+    
+    - name: Deploy infrastructure
+      run: |
+        cd infrastructure
+        npm run deploy
+    
+    - name: Deploy frontend
+      run: |
+        cd frontend
+        aws s3 sync build/ s3://bi-platform-frontend-${{ github.ref_name }}/ --delete
+        
+        # Get CloudFront distribution ID and create invalidation
+        DISTRIBUTION_ID=$(aws cloudfront list-distributions --query "DistributionList.Items[?Comment=='BI Platform Frontend ${{ github.ref_name }}'].Id" --output text)
+        if [ ! -z "$DISTRIBUTION_ID" ]; then
+          aws cloudfront create-invalidation --distribution-id $DISTRIBUTION_ID --paths "/*"
+        fi
+    
+    - name: Deploy backend
+      run: |
+        cd backend
+        zip -r deployment.zip dist/ node_modules/
+        aws lambda update-function-code --function-name bi-platform-api-${{ github.ref_name }} --zip-file fileb://deployment.zip
+
+  deploy-data-pipeline:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.event_name == 'schedule'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Setup Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Install Python dependencies
+      run: |
+        cd data-pipeline
+        pip install -r requirements.txt
+    
+    - name: Deploy Glue jobs
+      run: |
+        cd data-pipeline
+        python deploy_glue_jobs.py
+    
+    - name: Run FRED data ingestion
+      run: |
+        JOB_RUN_ID=$(aws glue start-job-run --job-name fred-data-ingestion --query 'JobRunId' --output text)
+        echo "Started FRED ingestion job: $JOB_RUN_ID"
+        
+        # Wait for completion
+        while true; do
+          STATUS=$(aws glue get-job-run --job-name fred-data-ingestion --run-id $JOB_RUN_ID --query 'JobRun.JobRunState' --output text)
+          if [ "$STATUS" = "SUCCEEDED" ]; then
+            echo "FRED ingestion completed successfully"
+            break
+          elif [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "ERROR" ] || [ "$STATUS" = "TIMEOUT" ]; then
+            echo "FRED ingestion failed with status: $STATUS"
+            exit 1
+          fi
+          echo "Waiting for FRED ingestion. Status: $STATUS"
+          sleep 30
+        done
+    
+    - name: Run ETL processing
+      run: |
+        ETL_JOB_RUN_ID=$(aws glue start-job-run --job-name etl-processing --query 'JobRunId' --output text)
+        echo "Started ETL processing job: $ETL_JOB_RUN_ID"
+        
+        # Wait for completion
+        while true; do
+          STATUS=$(aws glue get-job-run --job-name etl-processing --run-id $ETL_JOB_RUN_ID --query 'JobRun.JobRunState' --output text)
+          if [ "$STATUS" = "SUCCEEDED" ]; then
+            echo "ETL processing completed successfully"
+            break
+          elif [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "ERROR" ] || [ "$STATUS" = "TIMEOUT" ]; then
+            echo "ETL processing failed with status: $STATUS"
+            exit 1
+          fi
+          echo "Waiting for ETL processing. Status: $STATUS"
+          sleep 30
+        done
+
+  integration-tests:
+    needs: [build, deploy-data-pipeline]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Setup Node.js
+      uses: actions/setup-node@v3
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Run integration tests
+      run: |
+        cd tests
+        npm ci
+        npm run test:integration
+    
+    - name: Upload test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: integration-test-results
+        path: tests/results/
+
+  notify:
+    needs: [test, build, deploy-data-pipeline, integration-tests]
+    runs-on: ubuntu-latest
+    if: always()
+    
+    steps:
+    - name: Notify Slack on success
+      if: needs.test.result == 'success' && needs.build.result == 'success'
+      uses: 8398a7/action-slack@v3
+      with:
+        status: success
+        channel: '#bi-platform-deployments'
+        text: '✅ BI Platform deployment successful'
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    
+    - name: Notify Slack on failure
+      if: needs.test.result == 'failure' || needs.build.result == 'failure'
+      uses: 8398a7/action-slack@v3
+      with:
+        status: failure
+        channel: '#bi-platform-deployments'
+        text: '❌ BI Platform deployment failed'
+      env:
+        SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

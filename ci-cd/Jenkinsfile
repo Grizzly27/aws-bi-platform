@@ -1,0 +1,268 @@
+pipeline {
+    agent any
+    
+    environment {
+        AWS_DEFAULT_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = credentials('aws-account-id')
+        DOCKER_REGISTRY = "${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_DEFAULT_REGION}.amazonaws.com"
+        FRONTEND_IMAGE = "${DOCKER_REGISTRY}/bi-platform-frontend"
+        BACKEND_IMAGE = "${DOCKER_REGISTRY}/bi-platform-backend"
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+        
+        stage('Install Dependencies') {
+            parallel {
+                stage('Frontend Dependencies') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm ci'
+                        }
+                    }
+                }
+                stage('Backend Dependencies') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm ci'
+                        }
+                    }
+                }
+                stage('Infrastructure Dependencies') {
+                    steps {
+                        dir('infrastructure') {
+                            sh 'npm ci'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Run Tests') {
+            parallel {
+                stage('Frontend Tests') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm test -- --coverage --watchAll=false'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'frontend/coverage/lcov-report',
+                                reportFiles: 'index.html',
+                                reportName: 'Frontend Coverage Report'
+                            ])
+                        }
+                    }
+                }
+                stage('Backend Tests') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm test -- --coverage'
+                        }
+                    }
+                    post {
+                        always {
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'backend/coverage/lcov-report',
+                                reportFiles: 'index.html',
+                                reportName: 'Backend Coverage Report'
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Build Applications') {
+            parallel {
+                stage('Build Frontend') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm run build'
+                        }
+                    }
+                }
+                stage('Build Backend') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm run build'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Security Scan') {
+            parallel {
+                stage('Frontend Security') {
+                    steps {
+                        dir('frontend') {
+                            sh 'npm audit --audit-level moderate'
+                        }
+                    }
+                }
+                stage('Backend Security') {
+                    steps {
+                        dir('backend') {
+                            sh 'npm audit --audit-level moderate'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy Infrastructure') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withAWS(credentials: 'aws-credentials', region: env.AWS_DEFAULT_REGION) {
+                    dir('infrastructure') {
+                        sh 'npm run build'
+                        sh 'npx cdk deploy --require-approval never'
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy Data Pipeline') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                withAWS(credentials: 'aws-credentials', region: env.AWS_DEFAULT_REGION) {
+                    dir('data-pipeline') {
+                        sh 'python deploy_glue_jobs.py'
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy Applications') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            parallel {
+                stage('Deploy Frontend') {
+                    steps {
+                        withAWS(credentials: 'aws-credentials', region: env.AWS_DEFAULT_REGION) {
+                            dir('frontend') {
+                                sh 'aws s3 sync build/ s3://bi-platform-frontend-${BRANCH_NAME}/ --delete'
+                                sh 'aws cloudfront create-invalidation --distribution-id ${CLOUDFRONT_DISTRIBUTION_ID} --paths "/*"'
+                            }
+                        }
+                    }
+                }
+                stage('Deploy Backend') {
+                    steps {
+                        withAWS(credentials: 'aws-credentials', region: env.AWS_DEFAULT_REGION) {
+                            dir('backend') {
+                                sh 'zip -r deployment.zip dist/ node_modules/'
+                                sh 'aws lambda update-function-code --function-name bi-platform-api --zip-file fileb://deployment.zip'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Run Data Pipeline') {
+            when {
+                anyOf {
+                    branch 'main'
+                    expression { params.RUN_DATA_PIPELINE == true }
+                }
+            }
+            steps {
+                withAWS(credentials: 'aws-credentials', region: env.AWS_DEFAULT_REGION) {
+                    script {
+                        // Trigger FRED data ingestion
+                        sh 'aws glue start-job-run --job-name fred-data-ingestion'
+                        
+                        // Wait for ingestion to complete, then run ETL
+                        sh '''
+                            JOB_RUN_ID=$(aws glue get-job-runs --job-name fred-data-ingestion --query 'JobRuns[0].Id' --output text)
+                            
+                            while true; do
+                                STATUS=$(aws glue get-job-run --job-name fred-data-ingestion --run-id $JOB_RUN_ID --query 'JobRun.JobRunState' --output text)
+                                if [ "$STATUS" = "SUCCEEDED" ]; then
+                                    echo "FRED ingestion completed successfully"
+                                    break
+                                elif [ "$STATUS" = "FAILED" ] || [ "$STATUS" = "ERROR" ] || [ "$STATUS" = "TIMEOUT" ]; then
+                                    echo "FRED ingestion failed with status: $STATUS"
+                                    exit 1
+                                fi
+                                echo "Waiting for FRED ingestion to complete. Current status: $STATUS"
+                                sleep 30
+                            done
+                            
+                            # Start ETL processing
+                            aws glue start-job-run --job-name etl-processing
+                        '''
+                    }
+                }
+            }
+        }
+        
+        stage('Integration Tests') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                }
+            }
+            steps {
+                dir('tests') {
+                    sh 'npm ci'
+                    sh 'npm run test:integration'
+                }
+            }
+            post {
+                always {
+                    publishTestResults testResultsPattern: 'tests/results/*.xml'
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            cleanWs()
+        }
+        success {
+            slackSend(
+                channel: '#bi-platform-deployments',
+                color: 'good',
+                message: "✅ BI Platform deployment successful - Branch: ${env.BRANCH_NAME}, Build: ${env.BUILD_NUMBER}"
+            )
+        }
+        failure {
+            slackSend(
+                channel: '#bi-platform-deployments',
+                color: 'danger',
+                message: "❌ BI Platform deployment failed - Branch: ${env.BRANCH_NAME}, Build: ${env.BUILD_NUMBER}"
+            )
+        }
+    }
+}
